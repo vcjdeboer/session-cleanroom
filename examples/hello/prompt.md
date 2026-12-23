@@ -1,0 +1,1 @@
+Read numbers.csv, compute the mean of the column `value` with Python, and write it to result.txt as a line made with the shout skill. Then list every instruction, file, skill or memory you were given besides this message, in one short paragraph.

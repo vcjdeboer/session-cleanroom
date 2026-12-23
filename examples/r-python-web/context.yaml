@@ -1,0 +1,8 @@
+# R, Python and web calls, all recorded.
+claudeCode: 2.1.354
+model: claude-haiku-5-5
+effort: low
+tools: [Bash, Read, Write, WebSearch, WebFetch]
+packages: [python3, r-base-core]
+timeoutMinutes: 10
+maxTurns: 25

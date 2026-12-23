@@ -1,0 +1,7 @@
+claudeCode: 2.1.354
+model: claude-haiku-5-5
+effort: low
+tools: [Bash, Read, Write, Skill]
+packages: [python3]
+timeoutMinutes: 5
+maxTurns: 15

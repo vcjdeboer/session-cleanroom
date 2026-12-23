@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "check": "deno check extensions/models/session_cleanroom.ts",
+    "lint": "deno lint extensions/models/",
+    "test": "deno test -A extensions/models/"
+  },
+  "lint": { "rules": { "exclude": ["no-import-prefix"] } }
+}

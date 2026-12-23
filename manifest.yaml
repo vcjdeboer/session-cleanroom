@@ -1,0 +1,19 @@
+manifestVersion: 1
+name: "@vcjdeboer/session-cleanroom"
+version: "2026.12.23.1"
+license: "Apache-2.0"
+description: "Run Claude Code on your own Claude subscription in a fresh Docker container, with a context you declare up front in one folder: prompt, system prompt, files, skills and tools. A free preflight captures the exact request the model would get and refuses the run when anything undeclared is in it. Every turn, shell command, R and Python run (script, packages, exit code, files read and written) and web call is recorded in the swamp datastore, with the files the agent made."
+repository: "https://github.com/vcjdeboer/session-cleanroom"
+models:
+  - session_cleanroom.ts
+additionalFiles:
+  - README.md
+  - LICENSE.md
+  - NOTICE.md
+  - REQUIREMENTS.md
+labels:
+  - agents
+  - claude-code
+  - docker
+  - provenance
+  - reproducibility
