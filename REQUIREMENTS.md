@@ -50,6 +50,7 @@ Each requirement is checked by the named tests. The tests use a fake model, so t
 | R15 | Files from the container cannot lead to files of this computer. | `unpack: links out of the container are dropped` |
 | R16 | Bulky data is stored once: input files once for all runs that use them, and per run only what the agent made or changed; package folders are not stored. | `docker: records R and Python runs, files, web calls and subagents as they happened`, `docker: an agent that destroys the recording does not cost the run` |
 | R17 | A cancelled run does not go on using the subscription. | `docker: a cancelled run spends nothing, and the last page is still copied` |
+| R18 | A follow-up question goes on in the same environment, with the same declared context, and stores only what is new. | `docker: a follow-up goes on in the same environment and stores only what is new` |
 
 By design, without a test of its own: steps, subagents, environments and long outputs have the format of `@vcjdeboer/session-agent`, because its parser is copied unchanged (`scripts/sync-session-agent.sh`).
 
@@ -57,6 +58,7 @@ By design, without a test of its own: steps, subagents, environments and long ou
 
 | Gap | Consequence |
 |---|---|
+| The environment of a conversation is kept in Docker on this computer, not in the datastore. | It cannot go on elsewhere, or after the image is removed; the records stay. |
 | A page copy (`keepPages`) is a second download, right after the agent's own. | The site may have served something else; compare `bytes` with `agentBytes`. |
 | An agent that sets out to forge its own record can: the recorder runs as the same user. | It is a record, not a proof against a malicious agent. |
 | Downloads inside R, Python or `curl` show the host name, not the full address. | The script or command shows the address, if it is written there. |

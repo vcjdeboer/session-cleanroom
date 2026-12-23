@@ -21,6 +21,7 @@ const ENV: Record<string, string> = {
   CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO: "1",
   CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: "1",
   CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1",
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
   // Not a restriction: every shell command starts through the recorder.
   CLAUDE_CODE_SHELL_PREFIX: WRAPPER,
 };
@@ -44,22 +45,39 @@ export const settingsJson = (plugins: string[], keepPages = false) =>
     enabledPlugins: Object.fromEntries(plugins.map((p) => [p, false])),
   });
 
-/** Put the declared files, skills and system prompt into a fresh container. */
+/**
+ * Put the declared files, skills and system prompt into a container. In a container that goes on,
+ * whatever else the agent left among Claude Code's settings is removed first, so that it cannot
+ * become an instruction; `files` are then only the new ones.
+ */
 export async function install(
   id: string,
   ctx: Context,
   plugins: string[],
+  files = ctx.files.map((f) => f.path).filter((p) => p.startsWith("files/")),
 ): Promise<void> {
-  const put = async (sub: string, dest: string) => {
-    if (!ctx.files.some((f) => f.path.startsWith(`${sub}/`))) return;
+  await sh(
+    id,
+    "mkdir -p ~/.claude && chmod -R u+rwX ~/.claude && cd ~/.claude && " +
+      "find . -mindepth 1 -maxdepth 1 ! -name projects -exec rm -rf {} + && rm -rf ~/.claude.json*",
+  );
+  const put = async (sub: string, dest: string, paths: string[]) => {
+    if (!paths.length) return;
     await sh(
       id,
       `mkdir -p ${dest} && tar -xf - -C ${dest} --no-same-owner`,
-      await tarFolder(join(ctx.dir, sub)),
+      await tarFolder(
+        join(ctx.dir, sub),
+        paths.map((p) => `./${p.slice(sub.length + 1)}`),
+      ),
     );
   };
-  await put("files", "/work");
-  await put("skills", "~/.claude/skills");
+  await put("files", "/work", files);
+  await put(
+    "skills",
+    "~/.claude/skills",
+    ctx.files.map((f) => f.path).filter((p) => p.startsWith("skills/")),
+  );
   const enc = new TextEncoder();
   await sh(
     id,
@@ -83,6 +101,9 @@ export function claudeArgs(ctx: Context): string[] {
     "--verbose",
     "--dangerously-skip-permissions",
     "--strict-mcp-config",
+    // Not the settings of a project folder: the agent can write there.
+    "--setting-sources",
+    "user",
     "--tools",
     s.tools.join(","),
     ...(s.effort ? ["--effort", s.effort] : []),
@@ -132,6 +153,8 @@ export async function runClaude(o: {
   token: string;
   timeoutSec: number;
   baseUrl?: string;
+  /** The session to go on with. */
+  resume?: string;
   onLine?: (line: string) => Promise<void>;
 }): Promise<Turn> {
   const turn: Turn = { exitCode: -1, timedOut: false, stderr: "" };
@@ -154,8 +177,9 @@ export async function runClaude(o: {
     "-k",
     "10",
     String(Math.ceil(o.timeoutSec)),
-    "claude",
+    "/opt/cleanroom/claude",
     ...claudeArgs(o.ctx),
+    ...(o.resume ? ["--resume", o.resume] : []),
   ], {
     env,
     stdin: new TextEncoder().encode(o.ctx.prompt),

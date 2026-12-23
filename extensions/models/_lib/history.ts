@@ -12,11 +12,11 @@ const GIT =
 const dec = new TextDecoder(), enc = new TextEncoder();
 const isCommit = (c: string) => /^[0-9a-f]{40}$/.test(c);
 
-/** Check that strace works in this container; otherwise commands run without it. */
+/** Start a clean recording, and check that strace works here; otherwise commands run without it. */
 export async function traceable(id: string): Promise<boolean> {
   const out = await sh(
     id,
-    `mkdir -p ${REC}; r=$(timeout 10 /usr/bin/strace -DDD -f -o /dev/null echo ok 2>/dev/null); ` +
+    `rm -rf ${REC}/commands ${REC}/pages ${REC}/untraced; mkdir -p ${REC}; r=$(timeout 10 /usr/bin/strace -DDD -f -o /dev/null echo ok 2>/dev/null); ` +
       `[ "$r" = ok ] || touch ${REC}/untraced; echo "$r"`,
   );
   return dec.decode(out).trim() === "ok";
@@ -130,9 +130,26 @@ export class History {
   /**
    * Every version as a git bundle: one file with commits and contents only. The repository itself
    * was within the agent's reach, and its config could run commands on the computer that opens it.
+   * A follow-up holds only what is new after the commit `since`; null when nothing is.
    */
-  bundle(): Promise<Uint8Array> {
-    return sh(this.id, `${GIT} $G bundle create -q - HEAD main`);
+  async bundle(since: string): Promise<Uint8Array | null> {
+    const range = isCommit(since) ? `^${since} ` : "";
+    const n = await sh(
+      this.id,
+      `${GIT} $G rev-list --count ${range}main`,
+    );
+    if (dec.decode(n).trim() === "0") return null; // nothing new
+    return sh(this.id, `${GIT} $G bundle create -q - ${range}HEAD main`);
+  }
+
+  /** The last snapshot of the run before; "" in a fresh container. */
+  static async previous(id: string): Promise<string> {
+    const out = await sh(
+      id,
+      `${GIT} $G rev-parse -q --verify main 2>/dev/null; true`,
+    );
+    const c = dec.decode(out).trim();
+    return isCommit(c) ? c : "";
   }
 
   /** Whether any version ever kept holds this text. */

@@ -32,6 +32,9 @@ export const SettingsSchema = z.strictObject({
   maxBudgetUsd: z.number().positive().optional(),
   cpus: z.number().positive().default(2),
   memoryMb: z.number().int().min(512).default(4096),
+  followUps: z.boolean().default(true).describe(
+    "Keep the container's state as a local Docker image, so that `ask` can go on",
+  ),
   keepPages: z.boolean().default(false).describe(
     "Also store a copy of each web page the agent fetches (a second download)",
   ),

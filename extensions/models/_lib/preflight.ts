@@ -100,6 +100,8 @@ export function checkRequest(ctx: Context, r: ModelRequest): string[] {
       }
       // Allowed: the token counter and the list of declared skills.
       let left = b.replace(/<total_tokens>[^<]*<\/total_tokens>/g, "");
+      // Claude Code tells the model a declared budget.
+      if (s.maxBudgetUsd) left = left.replace(/USD budget: [^\n<]*/g, "");
       if (ctx.skills.length) {
         left = left.replace(
           /The following skills are available for use with the Skill tool:/g,

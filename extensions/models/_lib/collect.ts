@@ -3,7 +3,6 @@
  *
  * @module
  */
-import type { Context } from "./context.ts";
 import { docker, sh } from "./docker.ts";
 import { PRUNE, REC } from "./recorder.ts";
 
@@ -60,13 +59,44 @@ export async function settle(id: string): Promise<void> {
   );
 }
 
-/** The files of a container folder, package folders left out. */
-export async function listFiles(id: string, dir: string): Promise<string[]> {
+const PROJECTS = "/home/agent/.claude/projects";
+
+/** Claude Code's session files and their sizes. */
+export async function sessionSizes(id: string): Promise<Map<string, number>> {
   const out = await sh(
     id,
-    `cd ${dir} 2>/dev/null || exit 0; find . ${PRUNE} -o -type f -printf '%P\\0'`,
+    `cd ${PROJECTS} 2>/dev/null || exit 0; find . -type f -printf '%s %P\\0'`,
   );
-  return dec.decode(out).split("\0").filter(Boolean);
+  return new Map(
+    dec.decode(out).split("\0").filter(Boolean).map((l) => {
+      const i = l.indexOf(" ");
+      return [l.slice(i + 1), Number(l.slice(0, i))];
+    }),
+  );
+}
+
+/** What a run added to the session files: a follow-up stores only its own part. */
+export async function takeSession(
+  id: string,
+  before: Map<string, number>,
+  secret: string,
+): Promise<{ data: Uint8Array; secretHits: number }> {
+  const added = [...await sessionSizes(id)].filter(([p, n]) =>
+    n !== before.get(p) && !p.includes(secret)
+  );
+  await sh(
+    id,
+    `rm -rf ${REC}/session; cd ${PROJECTS} 2>/dev/null || exit 0; ` +
+      `while IFS= read -r -d '' from && IFS= read -r -d '' p; do ` +
+      `mkdir -p "${REC}/session/$(dirname "$p")"; ` +
+      `tail -c "+$from" -- "$p" >"${REC}/session/$p"; done`,
+    enc.encode(
+      added.map(([p]) =>
+        `${p.endsWith(".jsonl") ? (before.get(p) ?? 0) + 1 : 1}\0./${p}\0`
+      ).join(""),
+    ),
+  );
+  return takeFiles(id, `${REC}/session`, added.map(([p]) => p), secret);
 }
 
 /** Files of a container folder as a gzip tar, with the secret removed. */
@@ -127,30 +157,33 @@ export interface Change {
   sha256?: string;
 }
 
-/** Compare /work with the declared files. */
-export async function workChanges(
-  id: string,
-  ctx: Context,
-): Promise<Change[]> {
+/** SHA-256 of every file in /work, package folders left out. */
+export async function workHashes(id: string): Promise<Map<string, string>> {
   const out = dec.decode(
     await sh(
       id,
       `cd /work && find . ${PRUNE} -o -type f -print0 | xargs -0 -r sha256sum -z; true`,
     ),
   );
-  const before = new Map(
-    ctx.files.filter((f) => f.path.startsWith("files/"))
-      .map((f) => [f.path.slice(6), f.sha256]),
+  return new Map(
+    out.split("\0").filter(Boolean).map((l) => [l.slice(68), l.slice(0, 64)]),
   );
+}
+
+/** What changed in /work between two moments. */
+export function workChanges(
+  before: Map<string, string>,
+  after: Map<string, string>,
+): Change[] {
   const changes: Change[] = [];
-  for (const line of out.split("\0").filter(Boolean)) {
-    const sha256 = line.slice(0, 64), path = line.slice(68);
+  for (const [path, sha256] of after) {
     const old = before.get(path);
-    before.delete(path);
     if (old === undefined) changes.push({ path, change: "created", sha256 });
     else if (old !== sha256) changes.push({ path, change: "changed", sha256 });
   }
-  for (const path of before.keys()) changes.push({ path, change: "deleted" });
+  for (const path of before.keys()) {
+    if (!after.has(path)) changes.push({ path, change: "deleted" });
+  }
   return changes.sort((a, b) => (a.path < b.path ? -1 : 1));
 }
 

@@ -25,6 +25,7 @@ Anything else in the folder is an error, so a file never goes unnoticed. Two com
 | `image`, `packages` | `debian:bookworm-slim`, none | Debian or Ubuntu base image and extra apt packages |
 | `timeoutMinutes`, `maxTurns`, `maxBudgetUsd` | 30, none, none | limits; the budget is counted at list price |
 | `cpus`, `memoryMb` | 2, 4096 | container size |
+| `followUps` | `true` | keep the environment after a run, so that `ask` can go on |
 | `keepPages` | `false` | also store a copy of each web page the agent fetches |
 | `strict` | `true` | refuse to run when undeclared context is found |
 
@@ -40,7 +41,23 @@ swamp behavior create @vcjdeboer/session-cleanroom hello \
 
 swamp behavior run hello preview                         # free: shows what would be sent
 swamp behavior run hello run
-swamp behavior run hello run --input prompt="Another question"
+swamp behavior run hello ask --input prompt="A follow-up question"
+swamp behavior run hello run --input prompt="Another question"   # a new conversation
+```
+
+## Follow-up questions
+
+`run` starts a conversation in a fresh container. `ask` goes on in **the same environment**: the agent still has the conversation, its files in `/work` and whatever it installed. It follows the latest run, and refuses when that one failed before it could be kept; go on from an earlier one with `--input run=<run id>`.
+
+- **New data:** put new or changed files in the context folder's `files/` before you ask; they are added to `/work` first, over a file of the same name. A file you remove there stays in `/work`. Tell the agent about them in the question.
+- **May change between turns:** the prompt, files, `model`, `effort` and the limits. Anything else that defines the environment (tools, skills, system prompt, packages, Claude Code version) is refused: start a new conversation for that.
+- **Stored per turn:** only what is new. Every turn has its own run id; all share the tag `conversation`, and steps are numbered on. The history of a follow-up continues the one before: `git clone` the first, then `git pull <next file> main`.
+- **Stays clean:** before each turn, whatever the agent left among Claude Code's settings, hooks, skills and instruction files is removed. A `CLAUDE.md` in `/work` is an ordinary file: Claude Code does not load it. Claude Code itself may tell the agent that a background command of the turn before has ended.
+- **Tokens:** `usage` and `listPriceUsd` count the conversation so far; `step.tokens` has those of one turn.
+- **Where it lives:** the environment between turns is a Docker image on your computer, `session-cleanroom-run:<run id>`, not in the datastore. Once it is removed, the records stay but that conversation cannot go on. Docker allows roughly 100 turns in a row. Free the space with `docker rmi $(docker images -q session-cleanroom-run)`, or set `followUps: false` for runs you never follow up.
+
+```bash
+swamp data query 'specName == "step" && tags.conversation == "<first run id>"' --sort createdAt --select '{"question": content.input, "answer": content.output}'
 ```
 
 ## What makes it clean
@@ -106,13 +123,13 @@ Only a subscription token (`sk-ant-oat…`) is accepted. API keys are refused, a
 ## Limits
 
 - **The network is open, on purpose.** Leave out `Bash`, `WebFetch` and `WebSearch` for a run that must not look anything up.
-- **The agent can find the token.** It is not in its shell's environment, but a program in the container can read it from `/proc`. It is removed from everything stored, except where it was encoded or compressed first. When a file version held it, `history` is not kept. Do not give this untrusted prompts or files.
+- **The agent can find the token.** It is not in its shell's environment, but a program in the container can read it from `/proc`. It is removed from everything stored, except where it was encoded or compressed first. When a file version held it, `history` is not kept, for that conversation from then on. If the agent wrote it to a file, it is also in the local image kept for follow-ups. Do not give this untrusted prompts or files.
 - **It can reach your computer.** With Docker Desktop, the container can reach services on your computer through `host.docker.internal`, as every container can. Stop what should not be reached, such as an open notebook server.
 - **Stopping swamp hard leaves the run going** until its time limit. End it with `docker rm -f $(docker ps -q --filter label=session-cleanroom)`; a normal cancel does this by itself.
 - Outputs pass through memory: a run that makes several GB needs that much on your computer.
 - Tested on macOS (Apple silicon) with Docker Desktop; not yet on Linux.
 - `strace` must work in the container. Where it does not, the commands still run and are recorded without R and Python runs, files read and hosts, and `run.recording.error` says so.
-- The preflight sees the first request, not later ones; the transcript and session files hold the rest.
+- The preflight checks the first turn of a conversation. A follow-up is checked by what Claude Code reports at its start; the transcript and session files hold the rest.
 - The model itself is not reproducible, and `image` is only fixed when given by digest.
 
 ## Programs it starts

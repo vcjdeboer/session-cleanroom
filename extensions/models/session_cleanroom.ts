@@ -7,18 +7,28 @@
 import { isAbsolute, join } from "jsr:@std/path@1.1.2";
 import { z } from "npm:zod@4.1.13";
 import { type Context, loadContext, sha256 } from "./_lib/context.ts";
-import { ensureImage, remove, start, tarFolder } from "./_lib/docker.ts";
+import {
+  ensureImage,
+  imageId,
+  remove,
+  saveState,
+  start,
+  stateImage,
+  tarFolder,
+} from "./_lib/docker.ts";
 import { install, runClaude, type Turn } from "./_lib/claude.ts";
 import { checkInit, preflight } from "./_lib/preflight.ts";
 import {
   gzip,
-  listFiles,
   redact,
+  sessionSizes,
   settle,
   strayPaths,
   takeFiles,
+  takeSession,
   unpack,
   workChanges,
+  workHashes,
 } from "./_lib/collect.ts";
 import { History, traceable } from "./_lib/history.ts";
 import {
@@ -34,7 +44,7 @@ import {
   ToolOutputSchema,
 } from "./_lib/session_agent/schemas.ts";
 
-const VERSION = "2026.12.23.1";
+const VERSION = "2026.12.23.2";
 
 const GlobalArgsSchema = z.object({
   contextDir: z.string().min(1).describe(
@@ -52,6 +62,25 @@ const PromptArgs = z.object({
   ),
 });
 type PromptArgs = z.infer<typeof PromptArgs>;
+
+const AskArgs = z.object({
+  prompt: z.string().min(1).describe("The follow-up question"),
+  run: z.string().min(1).optional().describe(
+    "Go on from this run (its run id); default the latest",
+  ),
+});
+
+/** The run a follow-up goes on from. */
+interface Previous {
+  runId: string;
+  sessionId: string;
+  conversation: string;
+  turn: number;
+  nextStep: number;
+  plugins: string[];
+  /** The declared context of that run. */
+  context: Record<string, unknown>;
+}
 
 interface Handle {
   name: string;
@@ -135,6 +164,9 @@ async function recordAll(
     session: Uint8Array;
     first: string;
     last: string;
+    /** Last snapshot of the run before. */
+    lastKept: string;
+    firstStep: number;
   },
 ): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
@@ -148,6 +180,7 @@ async function recordAll(
         runId: o.runId,
         sessionId: r.sessionId,
         sessionRoot: dir,
+        firstStep: r.firstStep,
         first: r.first,
         last: r.last,
         secret: r.token,
@@ -169,8 +202,9 @@ async function recordAll(
     if (await new History(r.id).contains(r.token)) {
       out.history = "not kept: a version of a file held the subscription token";
     } else {
-      await o.file("history", await new History(r.id).bundle());
-      out.history = "kept";
+      const b = await new History(r.id).bundle(r.lastKept);
+      if (b) await o.file("history", b);
+      out.history = b ? "kept" : "nothing new";
     }
   } catch (e) {
     out.error = (e as Error).message.split(r.token).join("[REDACTED]");
@@ -182,7 +216,7 @@ async function recordAll(
 }
 
 /** One call: a run id shared by the names and tags of everything it writes. */
-async function open(args: PromptArgs, ctx: Ctx) {
+async function open(args: PromptArgs, ctx: Ctx, conversation?: string) {
   const dir = ctx.globalArgs.contextDir;
   const c = await loadContext(
     isAbsolute(dir) ? dir : join(ctx.repoDir, dir),
@@ -192,7 +226,11 @@ async function open(args: PromptArgs, ctx: Ctx) {
   const runId = `${at.replace(/[-:]|\.\d+Z$/g, "").toLowerCase()}-${
     crypto.randomUUID().slice(0, 6)
   }`;
-  const tags = { runId, contextHash: c.hash.slice(0, 16) };
+  const tags = {
+    runId,
+    conversation: conversation ?? runId,
+    contextHash: c.hash.slice(0, 16),
+  };
   const handles: Handle[] = [];
   const say = (msg: string) => ctx.logger.info("{msg}", { msg });
   const file = async (spec: string, data: Uint8Array | string) => {
@@ -209,9 +247,9 @@ async function open(args: PromptArgs, ctx: Ctx) {
   return { c, at, runId, tags, handles, say, file, resource };
 }
 
-/** Store the declared context, build the image and run the preflight. */
-async function prepare(o: Awaited<ReturnType<typeof open>>, ctx: Ctx) {
-  const { c, runId, say } = o;
+/** Store the declared context. */
+async function declare(o: Awaited<ReturnType<typeof open>>, ctx: Ctx) {
+  const { c, runId } = o;
   // Files and skills, stored once for every run that uses the same ones; the rest is in `context`.
   const own = c.files.filter((f) => /^(files|skills)\//.test(f.path));
   const bundle = own.length
@@ -239,6 +277,12 @@ async function prepare(o: Awaited<ReturnType<typeof open>>, ctx: Ctx) {
     const w = ctx.createFileWriter("bundle", bundle, {});
     o.handles.push(await w.writeAll(await gzip(await tarFolder(c.dir, tops))));
   }
+}
+
+/** Store the declared context, build the image and run the preflight. */
+async function prepare(o: Awaited<ReturnType<typeof open>>, ctx: Ctx) {
+  const { c, say } = o;
+  await declare(o, ctx);
   const image = await ensureImage(c.settings, say);
   say("preflight: capturing the request Claude Code would send");
   const pre = await preflight(image.tag, c);
@@ -270,12 +314,104 @@ async function doPreview(args: PromptArgs, ctx: Ctx) {
   }
 }
 
-async function doRun(args: PromptArgs, ctx: Ctx) {
+/** The run to go on from, or a clear reason why that is not possible. */
+async function previousRun(ctx: Ctx, wanted?: string): Promise<Previous> {
+  const read = async (name: string) =>
+    (await ctx.readResource?.(name) ?? undefined) as
+      | Record<string, unknown>
+      | undefined;
+  const id = wanted ?? (await read("latest-run"))?.runId;
+  if (!id) throw new Error("nothing to go on from: start with `run`");
+  const [run, context] = [await read(`run-${id}`), await read(`context-${id}`)];
+  const other =
+    "; name an earlier run with --input run=<run id>, or start with `run`";
+  if (!run || !context) {
+    throw new Error(`run ${id} was not finished or is not here${other}`);
+  }
+  if (!run.followUp || !run.sessionId) {
+    throw new Error(
+      `run ${id} cannot be followed up: its environment was not kept${other}`,
+    );
+  }
+  return {
+    runId: String(id),
+    sessionId: String(run.sessionId),
+    conversation: String(run.conversation),
+    turn: Number(run.turn),
+    nextStep: Number(run.nextStep),
+    plugins: run.pluginsSwitchedOff as string[],
+    context,
+  };
+}
+
+/** What defines the environment may not change within a conversation. */
+const FIXED = [
+  "claudeCode",
+  "image",
+  "packages",
+  "tools",
+  "systemPrompt",
+  "strict",
+  "keepPages",
+] as const;
+
+/** Check a follow-up's context against the run before; returns the files to add. */
+function newFiles(c: Context, prev: Previous): string[] {
+  const p = prev.context, was = p.settings as Record<string, unknown>;
+  const files = p.files as Context["files"];
+  const same = (a: unknown, b: unknown) =>
+    JSON.stringify(a) === JSON.stringify(b);
+  const skills = (l: Context["files"]) =>
+    l.filter((f) => f.path.startsWith("skills/"));
+  const changed = [
+    ...FIXED.filter((k) => !same(c.settings[k], was[k])),
+    ...((c.systemPrompt ?? null) === p.systemPrompt
+      ? []
+      : ["system-prompt.md"]),
+    ...(same(skills(c.files), skills(files)) ? [] : ["skills"]),
+  ];
+  if (changed.length) {
+    throw new Error(
+      `${
+        changed.join(", ")
+      } changed since run ${prev.runId}: a conversation keeps its environment. Start a new one with \`run\``,
+    );
+  }
+  return c.files.filter((f) =>
+    f.path.startsWith("files/") && !files.some((x) => same(x, f))
+  ).map((f) => f.path);
+}
+
+const doAsk = async (args: z.infer<typeof AskArgs>, ctx: Ctx) => {
+  subscriptionToken(ctx.globalArgs.token);
+  return doRun(args, ctx, await previousRun(ctx, args.run));
+};
+
+async function doRun(args: PromptArgs, ctx: Ctx, prev?: Previous) {
   const token = subscriptionToken(ctx.globalArgs.token);
-  const o = await open(args, ctx);
+  const o = await open(args, ctx, prev?.conversation);
   const c: Context = o.c, s = c.settings;
   try {
-    const { image, pre } = await prepare(o, ctx);
+    const added = prev ? newFiles(c, prev) : [];
+    // Also when this run fails: `ask` must never go on from an older one unasked.
+    o.handles.push(
+      await ctx.writeResource("latest", "latest-run", { runId: o.runId }),
+    );
+    let image, pre: { problems: string[]; plugins: string[] };
+    if (prev) {
+      image = {
+        tag: stateImage(prev.runId),
+        id: await imageId(stateImage(prev.runId)),
+      };
+      if (!image.id) {
+        throw new Error(
+          `the environment of run ${prev.runId} is no longer in Docker on this computer. Start a new conversation with \`run\``,
+        );
+      }
+      o.say(`going on from run ${prev.runId}, turn ${prev.turn}`);
+      await declare(o, ctx);
+      pre = { problems: [], plugins: prev.plugins };
+    } else ({ image, pre } = await prepare(o, ctx));
     const base = {
       runId: o.runId,
       contextHash: c.hash,
@@ -286,6 +422,9 @@ async function doRun(args: PromptArgs, ctx: Ctx) {
       effort: s.effort ?? null,
       image,
       pluginsSwitchedOff: pre.plugins,
+      conversation: o.tags.conversation,
+      turn: (prev?.turn ?? 0) + 1,
+      continues: prev?.runId ?? null,
     };
     if (pre.problems.length && s.strict) {
       await o.resource("run", {
@@ -314,7 +453,9 @@ async function doRun(args: PromptArgs, ctx: Ctx) {
     ctx.signal?.addEventListener("abort", () => remove(id));
     try {
       ctx.signal?.throwIfAborted();
-      await install(id, c, pre.plugins);
+      const lastKept = prev ? await History.previous(id) : "";
+      await install(id, c, pre.plugins, prev ? added : undefined);
+      const [before, sizes] = [await workHashes(id), await sessionSizes(id)];
       const first = await History.snapshot(id);
       const clean = (t: string) => redact(t, token);
       // From here on every fault is noted in the run record, never thrown before it is written:
@@ -354,6 +495,7 @@ async function doRun(args: PromptArgs, ctx: Ctx) {
             token,
             timeoutSec,
             baseUrl: ctx._baseUrl,
+            resume: prev?.sessionId,
             onLine: (l) => transcript.writeLine(clean(l)),
           }),
       );
@@ -367,37 +509,47 @@ async function doRun(args: PromptArgs, ctx: Ctx) {
         await attempt("page copies", undefined, () => pagesDone(id));
       }
       await attempt("ending leftover processes", undefined, () => settle(id));
-      const changes = await attempt("file list", [], () => workChanges(id, c));
-      const take = (
-        spec: string,
-        dir: string,
-        files: () => Promise<string[]>,
-      ) =>
-        attempt(spec, { data: new Uint8Array(), secretHits: 0 }, async () => {
-          const t = await takeFiles(id, dir, await files(), token);
-          await o.file(spec, t.data);
-          return t;
-        });
-      const work = await take(
-        "workspace",
-        "/work",
-        () =>
-          Promise.resolve(
-            changes.filter((x) => x.change !== "deleted").map((x) => x.path),
-          ),
-      );
-      const projects = "/home/agent/.claude/projects";
-      const session = await take(
-        "session",
-        projects,
-        () => listFiles(id, projects),
-      );
-      const stray = await attempt("stray paths", [], () => strayPaths(id));
+      // Before the state is kept: the next turn's history goes on from this commit.
       const last = await attempt(
         "last snapshot",
         "",
         () => History.snapshot(id),
       );
+      const kept = s.followUps && !!turn.init &&
+        outcome !== "undeclared-context" &&
+        await attempt("keeping the environment", false, async () => {
+          await saveState(id, o.runId);
+          return true;
+        });
+      const changes = await attempt(
+        "file list",
+        [],
+        async () => workChanges(before, await workHashes(id)),
+      );
+      const take = (
+        spec: string,
+        f: () => Promise<{ data: Uint8Array; secretHits: number }>,
+      ) =>
+        attempt(spec, { data: new Uint8Array(), secretHits: 0 }, async () => {
+          const t = await f();
+          await o.file(spec, t.data);
+          return t;
+        });
+      const work = await take(
+        "workspace",
+        () =>
+          takeFiles(
+            id,
+            "/work",
+            changes.filter((x) => x.change !== "deleted").map((x) => x.path),
+            token,
+          ),
+      );
+      const session = await take(
+        "session",
+        () => takeSession(id, sizes, token),
+      );
+      const stray = await attempt("stray paths", [], () => strayPaths(id));
       const recording = await recordAll(o, ctx, {
         id,
         token,
@@ -405,6 +557,8 @@ async function doRun(args: PromptArgs, ctx: Ctx) {
         session: session.data,
         first,
         last,
+        lastKept,
+        firstStep: prev?.nextStep ?? 0,
       });
       const error = [...faults, ...(recording.error ? [recording.error] : [])]
         .join("; ");
@@ -430,6 +584,8 @@ async function doRun(args: PromptArgs, ctx: Ctx) {
           strayPaths: stray,
           recording: { ...recording, ...(error ? { error } : {}) },
           secretHits: work.secretHits + session.secretHits,
+          followUp: kept ? stateImage(o.runId) : null,
+          nextStep: (prev?.nextStep ?? 0) + Number(recording.steps ?? 0),
           finishedAt: new Date().toISOString(),
         }, token),
       );
@@ -472,7 +628,12 @@ const LoadedSchema = z.object({
 /** Model definition (the older spelling of behavior, which every swamp version loads). */
 export const model = {
   type: "@vcjdeboer/session-cleanroom",
-  version: "2026.12.23.1",
+  version: "2026.12.23.2",
+  upgrades: [{
+    toVersion: "2026.12.23.2",
+    description: "Follow-up questions with ask; no change to the arguments",
+    upgradeAttributes: (old: Record<string, unknown>) => old,
+  }],
   globalArguments: GlobalArgsSchema,
   resources: {
     context: {
@@ -489,6 +650,7 @@ export const model = {
           path: z.string(),
           sha256: z.string(),
           size: z.number(),
+          executable: z.literal(true).optional(),
         })),
         bundle: z.string().nullable().describe(
           "Name of the bundle with the files and skills",
@@ -532,6 +694,15 @@ export const model = {
         startedAt: z.string(),
         finishedAt: z.string(),
         extensionVersion: z.string(),
+        conversation: z.string().describe("Run id of its first turn"),
+        turn: z.number().describe("1 for `run`, 2 and up for `ask`"),
+        continues: z.string().nullable().describe("The run it went on from"),
+        followUp: z.string().nullable().optional().describe(
+          "Docker image with its state, which `ask` goes on from",
+        ),
+        nextStep: z.number().optional().describe(
+          "Number of the conversation's next step",
+        ),
         claudeCode: z.string(),
         effort: z.string().nullable(),
         pluginsSwitchedOff: z.array(z.string()),
@@ -542,9 +713,11 @@ export const model = {
         sessionId: z.string().nullable().optional(),
         numTurns: z.number().nullable().optional(),
         usage: z.record(z.string(), z.unknown()).nullable().optional()
-          .describe("Tokens per model, as Claude Code reports them"),
+          .describe(
+            "Tokens per model of the conversation so far, as Claude Code reports them; `step.tokens` has those of one turn",
+          ),
         listPriceUsd: z.number().nullable().optional().describe(
-          "What the tokens would cost on the API; not money spent",
+          "What the conversation so far would cost on the API; not money spent",
         ),
         billing: z.literal("subscription").optional(),
         rateLimit: z.record(z.string(), z.unknown()).nullable().optional()
@@ -572,6 +745,12 @@ export const model = {
         ),
       }),
       ...keep,
+    },
+    latest: {
+      description: "The run that `ask` goes on from by default.",
+      schema: z.object({ runId: z.string() }),
+      lifetime: "infinite",
+      garbageCollection: 1,
     },
     step: {
       description:
@@ -641,7 +820,7 @@ export const model = {
     },
     session: {
       description:
-        "Claude Code's own session files, subagents included (gzip tar).",
+        "Claude Code's own session files, subagents included (gzip tar). A follow-up holds only what it added.",
       contentType: "application/gzip",
       ...keep,
     },
@@ -665,7 +844,14 @@ export const model = {
         "Preflight, then run Claude Code in a fresh container on the Claude subscription, and store everything it leaves. Refuses to start when undeclared context is found. Needs Docker.",
       kind: "action",
       arguments: PromptArgs,
-      execute: doRun,
+      execute: (args: PromptArgs, ctx: Ctx) => doRun(args, ctx),
+    },
+    ask: {
+      description:
+        "Follow up on the latest run, or on the one named, in the same environment: the agent keeps the conversation, its files and what it installed. New or changed files of the context folder are added first. Needs Docker on the computer that did the run.",
+      kind: "action",
+      arguments: AskArgs,
+      execute: doAsk,
     },
   },
 };

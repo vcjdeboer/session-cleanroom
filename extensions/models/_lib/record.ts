@@ -301,6 +301,8 @@ export async function recordRun(o: {
   container: string;
   runId: string;
   sessionId: string | undefined;
+  /** Number of its first step in the conversation. */
+  firstStep: number;
   sessionRoot: string;
   /** Snapshots of /work before Claude Code started and after it ended. */
   first: string;
@@ -390,7 +392,14 @@ export async function recordRun(o: {
         }
       }
     };
-    for (const d of await buildSteps(entries, sdir, 0, "/work")) {
+    for (
+      const d of await buildSteps(
+        entries,
+        sdir,
+        o.firstStep,
+        "/work",
+      )
+    ) {
       const name = `step-${o.runId}-${String(d.index).padStart(4, "0")}`;
       turns.push({ name, draft: d, parentStep: name });
       await follow(d, name, name, 1);

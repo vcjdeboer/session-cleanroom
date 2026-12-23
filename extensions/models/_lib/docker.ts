@@ -114,13 +114,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends ${
       .sort().join(" ")
   } && rm -rf /var/lib/apt/lists/*
 COPY --chmod=755 recorder/ /opt/cleanroom/
-RUN useradd -m -s /bin/bash agent && mkdir -p /work && chown agent /work
+RUN useradd -m -s /bin/bash agent && mkdir -p /work && chown agent /work \\
+ && su agent -c "curl -fsSL https://claude.ai/install.sh | bash -s ${s.claudeCode}" \\
+ && mv "$(readlink -f /home/agent/.local/bin/claude)" /opt/cleanroom/claude \\
+ && chown root:root /opt/cleanroom/claude && ln -sf /opt/cleanroom/claude /home/agent/.local/bin/claude \\
+ && test "$(su agent -c '/opt/cleanroom/claude --version' | cut -d' ' -f1)" = "${s.claudeCode}"
 USER agent
-RUN curl -fsSL https://claude.ai/install.sh | bash -s ${s.claudeCode} \\
- && test "$(/home/agent/.local/bin/claude --version | cut -d' ' -f1)" = "${s.claudeCode}"
 ENV PATH=/home/agent/.local/bin:$PATH
 WORKDIR /work
 `;
+
+/** The id of a local image; "" when there is none. */
+export async function imageId(tag: string): Promise<string> {
+  if ((await docker(["info"]).catch(() => ({ code: 1 }))).code !== 0) {
+    throw new Error(
+      "Docker is not running: start Docker Desktop and try again",
+    );
+  }
+  const r = await docker(["image", "inspect", "--format", "{{.Id}}", tag]);
+  return r.code === 0 ? text(r.stdout).trim() : "";
+}
 
 /** Build the agent image unless it exists. Returns its tag and image id. */
 export async function ensureImage(
@@ -131,15 +144,8 @@ export async function ensureImage(
   const tag = `session-cleanroom:${
     (await sha256(file + JSON.stringify(SCRIPTS))).slice(0, 12)
   }`;
-  if ((await docker(["info"]).catch(() => ({ code: 1 }))).code !== 0) {
-    throw new Error(
-      "Docker is not running: start Docker Desktop and try again",
-    );
-  }
-  const inspect = () =>
-    docker(["image", "inspect", "--format", "{{.Id}}", tag]);
-  let r = await inspect();
-  if (r.code !== 0) {
+  let id = await imageId(tag);
+  if (!id) {
     log(`building image ${tag} (first use of these settings)`);
     const dir = await Deno.makeTempDir({ prefix: "session-cleanroom-image-" });
     try {
@@ -154,9 +160,9 @@ export async function ensureImage(
     } finally {
       await Deno.remove(dir, { recursive: true });
     }
-    r = await inspect();
+    id = await imageId(tag);
   }
-  return { tag, id: text(r.stdout).trim() };
+  return { tag, id };
 }
 
 /**
@@ -201,6 +207,13 @@ export async function start(
   ]);
   return text(out).trim();
 }
+
+/** The image that holds the state after a run. */
+export const stateImage = (runId: string) => `session-cleanroom-run:${runId}`;
+
+/** Keep a container's state as an image on this computer. */
+export const saveState = (id: string, runId: string): Promise<Uint8Array> =>
+  dockerOk(["commit", id, stateImage(runId)], { timeoutMs: 600_000 });
 
 /** Remove a container, ignoring errors. */
 export const remove = async (id: string): Promise<void> => {

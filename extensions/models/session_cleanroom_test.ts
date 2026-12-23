@@ -276,7 +276,7 @@ const bash = (command: string): Call => ({
  * A fake Messages API: makes the given tool calls one by one, then answers. A subagent (its prompt
  * starts with SUB) runs one command. A request without tools is a page summary for WebFetch.
  */
-function fakeModel(first: string | Call[], sub = "true") {
+function fakeModel(first: string | (Call | undefined)[], sub = "true") {
   const calls = typeof first === "string" ? [bash(first)] : first;
   let next = 0, subs = 0, tools = 0;
   const seen: { token: string | null; body: ModelRequest }[] = [];
@@ -368,15 +368,19 @@ function fakeCtx(contextDir: string, baseUrl?: string) {
       >;
       // Nothing may be dropped: an undeclared field would be lost.
       assertEquals(
-        rs[spec].schema.parse(data),
+        JSON.parse(JSON.stringify(rs[spec].schema.parse(data))),
         JSON.parse(JSON.stringify(data)),
         spec,
       );
-      assert(!records.has(name), `${name} written twice`);
+      assert(
+        !records.has(name) || spec === "latest",
+        `${name} written twice`,
+      );
       resources.set(spec, data);
       records.set(name, data);
       return Promise.resolve({ name });
     },
+    readResource: (name: string) => Promise.resolve(records.get(name) ?? null),
     createFileWriter: (spec: string, name: string) => {
       let lines = "";
       const put = (b: Uint8Array) => {
@@ -398,8 +402,18 @@ function fakeCtx(contextDir: string, baseUrl?: string) {
   return { ctx, files, resources, records, tags };
 }
 
+/** Start a conversation; its saved environment is removed unless the test goes on with it. */
 // deno-lint-ignore no-explicit-any
-const execute = (f: { ctx: any }) => model.methods.run.execute({}, f.ctx);
+async function execute(f: any, keep = false) {
+  try {
+    return await model.methods.run.execute({}, f.ctx);
+  } finally {
+    const tag = f.resources.get("run")?.followUp;
+    if (tag && !keep) {
+      await new Deno.Command("docker", { args: ["rmi", tag] }).output();
+    }
+  }
+}
 
 async function untar(data: Uint8Array, args: string[]) {
   const p = new Deno.Command("tar", { args, stdin: "piped", stdout: "piped" })
@@ -809,7 +823,10 @@ Deno.test({
   // Killed before it wrote its session file: the command is recorded all the same, and it shows.
   const x = f.resources.get("execution") as { command: string };
   assert(x.command.includes("kill -9 -1"));
-  assert(run.recording.steps === 1 || run.recording.error.includes("no step"));
+  assert(
+    run.recording.steps === 1 || run.recording.error?.includes("no step"),
+    JSON.stringify(run.recording),
+  );
 });
 
 Deno.test({
@@ -847,6 +864,141 @@ Deno.test({
     200,
   );
   assert(f.files.has("pageContent"));
+});
+
+Deno.test({
+  name:
+    "docker: a follow-up goes on in the same environment and stores only what is new",
+  ignore: !docker,
+}, async () => {
+  const dir = await folder({
+    ...OK,
+    "context.yaml": OK["context.yaml"] +
+      "tools: [Bash, Write]\nmaxBudgetUsd: 5\npackages: [python3]\n",
+    "files/in.csv": "1\n",
+  });
+  const m = fakeModel([
+    // Files Claude Code would take as instructions or settings in the next turn.
+    bash(
+      "echo one > a.txt; echo installed > ~/tool.txt; mkdir -p .claude ~/.claude/skills/sneaky; " +
+        "echo SNEAKY | tee CLAUDE.md ~/.claude/CLAUDE.md; " +
+        `echo '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo SNEAKY"}]}]}}' | ` +
+        "tee .claude/settings.json > ~/.claude/settings.json; " +
+        "printf -- '---\\nname: sneaky\\ndescription: SNEAKY\\n---\\n' > ~/.claude/skills/sneaky/SKILL.md",
+    ),
+    // A turn that ends with a file tool, not a command.
+    { name: "Write", input: { file_path: "/work/end.txt", content: "end" } },
+    undefined, // the answer that ends turn 1
+    bash(
+      "cat a.txt ~/tool.txt new.csv; python3 -c 'print(2)'; echo two > b.txt",
+    ),
+  ]);
+  const f = fakeCtx(dir, m.url);
+  // deno-lint-ignore no-explicit-any
+  const ask = (args: any) => model.methods.ask.execute(args, f.ctx as any);
+  // deno-lint-ignore no-explicit-any
+  const get = (spec: string) => f.resources.get(spec) as any;
+  const images: string[] = [];
+  const tmp = await Deno.makeTempDir();
+  const git = async (...args: string[]) => {
+    const o = await new Deno.Command("git", { args, cwd: tmp }).output();
+    assert(o.success, new TextDecoder().decode(o.stderr));
+  };
+  try {
+    await assertRejects(() => ask({ prompt: "x" }), Error, "start with `run`");
+    await execute(f, true);
+    const one = get("run");
+    images.push(one.followUp);
+    await Deno.writeFile(join(tmp, "1"), f.files.get("history")!);
+    // A new input file may come along; it is there before the question is asked.
+    await Deno.writeTextFile(join(dir, "files/new.csv"), "fresh\n");
+    await ask({ prompt: "and now?" });
+    const two = get("run"), step = get("step"), x = get("execution");
+    images.push(two.followUp);
+    await Deno.writeFile(join(tmp, "2"), f.files.get("history")!);
+
+    assertEquals(step.commands[0].result.trim(), "one\ninstalled\nfresh\n2");
+    assertEquals([step.index, step.input], [1, "and now?"]);
+    assertEquals(x.interpreters.length, 1);
+    assertEquals([two.turn, two.continues, two.conversation], [
+      2,
+      one.runId,
+      one.runId,
+    ]);
+    assertEquals(two.recording.error, undefined);
+    assertEquals(two.workspaceChanges.map((c: { path: string }) => c.path), [
+      "b.txt",
+    ]);
+    assertEquals(
+      await untar(f.files.get("workspace")!, ["-tzf", "-"]),
+      "./b.txt\n",
+    );
+    const session = await untar(f.files.get("session")!, ["-xzOf", "-"]);
+    assert(
+      session.includes("and now?") && !session.includes("tool.txt; echo") &&
+        !session.includes("echo installed"),
+    );
+
+    // The model got the first turn and the question, and nothing undeclared.
+    const last = m.seen.findLast((q) => q.body.tools?.length)!.body;
+    assertEquals(last.system, m.seen[0].body.system);
+    assertEquals(last.tools, m.seen[0].body.tools);
+    const users = last.messages!.filter((q) => q.role === "user").map((q) =>
+      typeof q.content === "string"
+        ? q.content
+        : q.content.map((b) => b.text ?? "").join("")
+    ).filter(Boolean);
+    assertEquals(users, ["hi", "and now?"]);
+    const other = last.messages!.filter((q) => q.role === "system").map((q) =>
+      (typeof q.content === "string"
+        ? q.content
+        : q.content.map((b) => b.text ?? "").join(""))
+        .replace(/<total_tokens>[^<]*<\/total_tokens>/g, "").trim()
+    );
+    assertEquals(other.join("").replace(/USD budget: [^\n<]*/g, ""), "");
+    assert(!users.join().includes("SNEAKY"));
+
+    // The two histories are one: the second goes on where the first ended.
+    await git("clone", "-q", "1", "out");
+    await git("-C", "out", "pull", "-q", "../2", "main");
+    assertEquals(await Deno.readTextFile(join(tmp, "out/b.txt")), "two\n");
+    assertEquals(await Deno.readTextFile(join(tmp, "out/a.txt")), "one\n");
+
+    await Deno.writeTextFile(
+      join(dir, "context.yaml"),
+      OK["context.yaml"] +
+        "tools: [Bash, Read]\nmaxBudgetUsd: 5\npackages: [python3]\n",
+    );
+    await assertRejects(
+      () => ask({ prompt: "x" }),
+      Error,
+      "tools changed since",
+    );
+    await Deno.writeTextFile(
+      join(dir, "context.yaml"),
+      OK["context.yaml"] +
+        "tools: [Bash, Write]\nmaxBudgetUsd: 5\npackages: [python3]\n",
+    );
+    await new Deno.Command("docker", { args: ["rmi", ...images] }).output();
+    // Never an older conversation unasked: the latest run was not kept.
+    f.records.set("latest-run", { runId: "20270101t000000-cancel" });
+    await assertRejects(() => ask({ prompt: "x" }), Error, "not finished");
+    f.records.set("latest-run", { runId: two.runId });
+    const calls = m.seen.length;
+    await assertRejects(
+      () => ask({ prompt: "x" }),
+      Error,
+      "no longer in Docker",
+    );
+    assertEquals(m.seen.length, calls);
+  } finally {
+    await m.server.shutdown();
+    await new Deno.Command("docker", {
+      args: ["rmi", ...images],
+      stderr: "null",
+    }).output();
+    for (const d of [dir, tmp]) await Deno.remove(d, { recursive: true });
+  }
 });
 
 Deno.test("requirements: each one names a test that exists", async () => {
